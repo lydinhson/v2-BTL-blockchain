@@ -252,17 +252,24 @@ def create_node_app(
         return jsonify({"logs": list(log_buffer)})
 
     # ---------------------------------------------------------------- Giao dịch
-    def build_signed_tx(data: dict):
-        if "recipient" not in data or "amount" not in data:
-            raise ValueError("Thiếu trường 'recipient' hoặc 'amount'")
-        tx = Transaction(
-            sender=wallet.public_key_hex,
-            recipient=str(data["recipient"]).strip(),
-            amount=data["amount"],
-            nonce=blockchain.get_next_nonce(wallet.public_key_hex),  # Số thứ tự giao dịch kế tiếp
+    def build_signed_tx(data: dict):  # Hàm dựng và ký giao dịch từ dữ liệu JSON người dùng gửi lên
+        """
+        Ý nghĩa trong toàn hệ thống:
+        - Tự động gắn Public Key của node gửi (`wallet.public_key_hex`) vào trường `sender`,
+          tạo giao dịch và ký bằng Private Key trước khi phát tán.
+        - Nhờ vậy, khi giao dịch đi qua mạng P2P, các node nhận đều có sẵn Public Key
+          của người gửi để xác minh chữ ký ECDSA.
+        """
+        if "recipient" not in data or "amount" not in data:  # Kiểm tra bắt buộc có người nhận và số tiền
+            raise ValueError("Thiếu trường 'recipient' hoặc 'amount'")  # Báo lỗi nếu thiếu trường dữ liệu cần thiết
+        tx = Transaction(  # Khởi tạo đối tượng Transaction mới
+            sender=wallet.public_key_hex,  # Gắn trực tiếp Public Key hex của node gửi làm địa chỉ nguồn
+            recipient=str(data["recipient"]).strip(),  # Lấy địa chỉ ví (Public Key hex) người nhận, loại khoảng trắng thừa
+            amount=data["amount"],  # Gán số tiền giao dịch
+            nonce=blockchain.get_next_nonce(wallet.public_key_hex),  # Số thứ tự giao dịch kế tiếp để chống replay attack
         )
-        tx.sign_transaction(wallet)
-        return tx
+        tx.sign_transaction(wallet)  # Ký lên mã băm giao dịch bằng Private Key của ví node này
+        return tx  # Trả về giao dịch đã ký hoàn chỉnh
 
     @app.route("/transactions/send", methods=["POST"])
     def create_and_broadcast_tx():
@@ -285,7 +292,7 @@ def create_node_app(
             f"Đã ký giao dịch {tx_hash}: {tx.amount:g} → {short(tx.recipient)} (nonce {tx.nonce}). "
             f"Xác minh ECDSA hợp lệ → thêm vào Mempool và phát tán",
         )
-        broadcast("/transactions/receive", tx.to_dict())
+        broadcast("/transactions/receive", tx.to_dict())  # Phát tán giao dịch (kèm sender = public_key_hex) cho các peer khác
         return jsonify({"message": "Đã ký và phát tán giao dịch", "transaction": tx.to_dict()}), 201
 
     @app.route("/transactions/sign", methods=["POST"])
@@ -403,21 +410,27 @@ def create_node_app(
         # Trả về danh sách peer (kèm chính mình) để node mới học thêm peer
         return jsonify({"message": "Đã cập nhật danh sách peer", "peers": peer_list() + [self_url]}), 201
 
-    @app.route("/nodes/addresses", methods=["GET"])
+    @app.route("/nodes/addresses", methods=["GET"])  # API cho phép tra cứu địa chỉ ví (Public Key) của các peer
     def peer_addresses():
-        """Hỏi địa chỉ ví của từng peer (dùng cho danh sách người nhận trên giao diện)."""
-        def fetch(peer):
-            try:
-                resp = requests.get(f"{peer}/wallet", timeout=2)
-                return {"url": peer, "online": True, "address": resp.json()["address"]}
-            except (requests.exceptions.RequestException, ValueError, KeyError):
-                return {"url": peer, "online": False, "address": None}
+        """
+        Hỏi địa chỉ ví của từng peer (dùng cho danh sách người nhận trên giao diện).
 
-        targets = peer_list()
-        if not targets:
-            return jsonify({"peers": []})
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            return jsonify({"peers": list(pool.map(fetch, targets))})
+        Ý nghĩa trong toàn hệ thống:
+        - Giúp node hiện tại chủ động lấy Public Key hex (địa chỉ ví) của các peer đang
+          online thông qua endpoint GET /wallet để hiển thị cho người dùng chọn người nhận.
+        """
+        def fetch(peer):  # Hàm con truy vấn thông tin ví của một peer đơn lẻ
+            try:  # Bọc try để lỗi 1 peer không làm gián đoạn truy vấn các peer còn lại
+                resp = requests.get(f"{peer}/wallet", timeout=2)  # Gọi GET /wallet sang peer (tối đa 2 giây)
+                return {"url": peer, "online": True, "address": resp.json()["address"]}  # Trả về URL, trạng thái online và Public Key hex
+            except (requests.exceptions.RequestException, ValueError, KeyError):  # Bắt lỗi mạng, JSON sai hoặc thiếu trường "address"
+                return {"url": peer, "online": False, "address": None}  # Đánh dấu peer ngoại tuyến nếu không lấy được địa chỉ
+
+        targets = peer_list()  # Lấy bản sao danh sách URL các peer hiện có
+        if not targets:  # Nếu chưa kết nối với peer nào
+            return jsonify({"peers": []})  # Trả về danh sách rỗng ngay
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:  # Hỏi song song các peer qua thread pool
+            return jsonify({"peers": list(pool.map(fetch, targets))})  # Gom kết quả từng peer thành JSON trả về
 
     # ---------------------------------------------------------------- Khởi động
     log("info", f"Khởi động Full Node tại {self_url}, sổ cái {len(blockchain.chain)} khối, độ khó PoW {difficulty}")

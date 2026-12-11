@@ -45,17 +45,24 @@ class Transaction:
             raise ValueError("Không thể ký giao dịch cho ví của người khác!")
         self.signature = wallet.sign(self.calculate_hash())
 
-    def is_valid(self) -> bool:
-        """Kiểm tra tính toàn vẹn và xác minh chữ ký số ECDSA."""
-        if not math.isfinite(self.amount) or self.amount <= 0:  # chặn cả NaN / vô cực
-            return False
-        if not isinstance(self.recipient, str) or not self.recipient:
-            return False
+    def is_valid(self) -> bool:  # Phương thức tự kiểm tra tính hợp lệ cơ bản của giao dịch
+        """
+        Kiểm tra tính toàn vẹn và xác minh chữ ký số ECDSA.
+
+        Ý nghĩa trong toàn hệ thống:
+        - Là lớp xác thực ở cấp độ từng giao dịch đơn lẻ (không phụ thuộc lịch sử sổ cái).
+        - Được gọi trong Blockchain.try_add_transaction() trước khi nhận vào Mempool và trong
+          Blockchain.validate_chain() khi kiểm tra lại từng giao dịch thuộc các khối.
+        """
+        if not math.isfinite(self.amount) or self.amount <= 0:  # Chặn cả NaN / vô cực và số tiền <= 0
+            return False  # Giao dịch không hợp lệ về giá trị tiền
+        if not isinstance(self.recipient, str) or not self.recipient:  # Địa chỉ người nhận phải là chuỗi khác rỗng
+            return False  # Thiếu người nhận thì giao dịch không hợp lệ
         if self.sender == SYSTEM_SENDER:  # Giao dịch thưởng đào khối (Coinbase)
-            return True
-        if not self.signature:
-            return False
-        return Wallet.verify(self.sender, self.calculate_hash(), self.signature)
+            return True  # Không có chữ ký ECDSA nên hợp lệ ngay ở cấp Transaction
+        if not self.signature:  # Giao dịch thường bắt buộc phải có chữ ký (khác None/rỗng)
+            return False  # Thiếu chữ ký thì từ chối
+        return Wallet.verify(self.sender, self.calculate_hash(), self.signature)  # Xác minh ECDSA bằng Public Key (sender) và hash giao dịch hiện tại
 
     def to_dict(self) -> dict:
         return {

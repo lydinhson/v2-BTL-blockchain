@@ -20,10 +20,17 @@ class Wallet:
     def private_key_hex(self) -> str:
         return self.private_key.to_string().hex()
 
-    @property
+    @property  # Thuộc tính chỉ đọc, truy cập trực tiếp như wallet.public_key_hex
     def public_key_hex(self) -> str:
+        """
+        Ý nghĩa trong toàn hệ thống:
+        - Đóng vai trò là địa chỉ ví duy nhất của mỗi node trên mạng P2P.
+        - Vì địa chỉ ví chính là Public Key dạng hex, các node khác khi nhận giao dịch
+          hay khối mới sẽ có sẵn khóa công khai để xác minh chữ ký ECDSA mà không cần
+          bảng tra cứu public key trung gian.
+        """
         # Dùng trực tiếp chuỗi hex của Public Key làm địa chỉ ví để dễ xác minh
-        return self.public_key.to_string().hex()
+        return self.public_key.to_string().hex()  # Chuyển VerifyingKey sang bytes rồi mã hóa thành chuỗi hex
 
     def sign(self, data_hash: str) -> str:
         """Ký lên mã băm SHA-256 của giao dịch bằng Private Key."""
@@ -32,20 +39,28 @@ class Wallet:
         )
         return signature_bytes.hex()
 
-    @staticmethod
+    @staticmethod  # Phương thức tĩnh: xác minh chữ ký mà không cần khởi tạo đối tượng Wallet
     def verify(public_key_hex: str, data_hash: str, signature_hex: str) -> bool:
-        """Xác minh chữ ký số bằng Public Key (không cần biết Private Key)."""
-        try:
-            verifying_key = VerifyingKey.from_string(
-                bytes.fromhex(public_key_hex), curve=SECP256k1
+        """
+        Xác minh chữ ký số bằng Public Key (không cần biết Private Key).
+
+        Ý nghĩa trong toàn hệ thống:
+        - Là nền tảng mật mã học ở tầng thấp nhất: đảm bảo chỉ chủ sở hữu Private Key
+          tương ứng mới tạo được chữ ký và nội dung giao dịch không bị sửa sau khi ký.
+        - Được Transaction.is_valid() gọi trực tiếp khi kiểm tra giao dịch vào Mempool
+          và khi xác thực lại toàn bộ chuỗi khối.
+        """
+        try:  # Bắt lỗi chữ ký sai hoặc chuỗi hex không hợp lệ
+            verifying_key = VerifyingKey.from_string(  # Tái tạo khóa xác minh ECDSA từ byte thô
+                bytes.fromhex(public_key_hex), curve=SECP256k1  # Giải mã Public Key hex sang bytes trên đường cong secp256k1
             )
-            return verifying_key.verify(
-                bytes.fromhex(signature_hex),
-                data_hash.encode("utf-8"),
-                hashfunc=hashlib.sha256,
-            )
-        except (BadSignatureError, ValueError, AssertionError):
-            return False
+            return verifying_key.verify(  # Thực hiện kiểm tra toán học chữ ký ECDSA
+                bytes.fromhex(signature_hex),  # Giải mã chữ ký hex sang bytes
+                data_hash.encode("utf-8"),  # Chuyển chuỗi mã băm dữ liệu sang bytes UTF-8
+                hashfunc=hashlib.sha256,  # Dùng cùng hàm băm SHA-256 như lúc ký ở Wallet.sign()
+            )  # Trả về True nếu chữ ký khớp với data_hash và public_key_hex
+        except (BadSignatureError, ValueError, AssertionError):  # Chữ ký sai, hex lỗi hoặc sai độ dài khóa/chữ ký
+            return False  # Quy về False an toàn thay vì làm gián đoạn chương trình
 
     # ------------------------------------------------------------------
     # Lưu / nạp khóa để Node giữ nguyên địa chỉ ví sau khi khởi động lại

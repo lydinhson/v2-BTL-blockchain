@@ -60,38 +60,47 @@ class Blockchain:
     def _confirmed_tx_hashes(self) -> set:
         return {tx.calculate_hash() for block in self.chain for tx in block.transactions}
 
-    def try_add_transaction(self, tx: Transaction) -> Tuple[bool, str]:
-        """Xác minh giao dịch trước khi đưa vào Mempool, trả về (thành công, lý do)."""
+    def try_add_transaction(self, tx: Transaction) -> Tuple[bool, str]:  # Kiểm tra toàn diện giao dịch trước khi đưa vào Mempool
+        """
+        Xác minh giao dịch trước khi đưa vào Mempool, trả về (thành công, lý do).
+
+        Ý nghĩa trong toàn hệ thống:
+        - Là cổng kiểm soát giao dịch đầu vào (Mempool Gatekeeper), đối chiếu với chuỗi đã
+          xác nhận và Mempool hiện tại.
+        - Được gọi ở endpoint /transactions/send (giao dịch do node tự tạo) và /transactions/receive
+          (giao dịch nhận qua gossip từ peer) để chặn giao dịch giả mạo, sai nonce, trùng lặp
+          hoặc chi tiêu kép trước khi phát tán tiếp hoặc đóng khối.
+        """
         # Giao dịch thưởng chỉ được tạo bởi chính node khi đào khối, không nhận từ bên ngoài
-        if tx.sender == SYSTEM_SENDER:
-            return False, "Giao dịch SYSTEM không được gửi từ bên ngoài"
-        if not math.isfinite(tx.amount) or tx.amount <= 0:
-            return False, "Số tiền phải là số dương"
+        if tx.sender == SYSTEM_SENDER:  # Chặn giao dịch giả danh "SYSTEM" từ client hoặc peer gửi vào
+            return False, "Giao dịch SYSTEM không được gửi từ bên ngoài"  # Chỉ node tự tạo Coinbase khi đào khối
+        if not math.isfinite(tx.amount) or tx.amount <= 0:  # Kiểm tra số tiền phải là số thực hữu hạn dương
+            return False, "Số tiền phải là số dương"  # Từ chối kèm lý do cụ thể
 
         # 1. Xác minh chữ ký số ECDSA bằng Public Key của người gửi
-        if not tx.is_valid():
+        if not tx.is_valid():  # Gọi Transaction.is_valid() để xác minh định dạng và chữ ký ECDSA
             return False, "Chữ ký ECDSA không hợp lệ (dữ liệu đã bị sửa hoặc ký sai khóa)"
 
         # 2. Chống phát lại (Replay Attack): giao dịch đã có trong chuỗi hoặc Mempool
-        tx_hash = tx.calculate_hash()
-        if tx_hash in self._confirmed_tx_hashes() or any(
-            t.calculate_hash() == tx_hash for t in self.mempool
+        tx_hash = tx.calculate_hash()  # Tính mã băm định danh duy nhất của giao dịch
+        if tx_hash in self._confirmed_tx_hashes() or any(  # Kiểm tra hash đã tồn tại trong các khối đã xác nhận chưa
+            t.calculate_hash() == tx_hash for t in self.mempool  # Hoặc đã nằm trong Mempool chờ đào chưa
         ):
-            return False, TX_DUPLICATE
+            return False, TX_DUPLICATE  # Từ chối giao dịch lặp (node dùng chuỗi này để trả HTTP 409 khi gossip)
 
         # 3. Nonce phải đúng số thứ tự tiếp theo của ví người gửi
-        expected_nonce = self.get_next_nonce(tx.sender)
-        if tx.nonce != expected_nonce:
+        expected_nonce = self.get_next_nonce(tx.sender)  # Nonce kỳ vọng = số tx đã xác nhận + số tx đang chờ của ví gửi
+        if tx.nonce != expected_nonce:  # Nếu nonce lệch (cũ, nhảy cóc hoặc gửi trùng thứ tự)
             return False, f"Sai nonce (mong đợi {expected_nonce}, nhận {tx.nonce})"
 
         # 4. Chống chi tiêu kép: số dư trừ các khoản đang chờ phải đủ
-        pending_spent = sum(t.amount for t in self.mempool if t.sender == tx.sender)
-        available = self.get_balance(tx.sender) - pending_spent
-        if available < tx.amount:
+        pending_spent = sum(t.amount for t in self.mempool if t.sender == tx.sender)  # Tổng tiền ví này đã cam kết chi trong Mempool
+        available = self.get_balance(tx.sender) - pending_spent  # Số dư khả dụng = số dư trên chuỗi - phần đang chờ
+        if available < tx.amount:  # Nếu số dư khả dụng không đủ cho giao dịch mới
             return False, f"Không đủ số dư (khả dụng {available:g}, cần {tx.amount:g})"
 
-        self.mempool.append(tx)
-        return True, "Chữ ký ECDSA hợp lệ, đã thêm vào Mempool"
+        self.mempool.append(tx)  # Qua toàn bộ kiểm tra -> thêm giao dịch vào Mempool chờ đào khối
+        return True, "Chữ ký ECDSA hợp lệ, đã thêm vào Mempool"  # Báo thành công kèm mô tả
 
     def add_transaction(self, tx: Transaction) -> bool:
         """Xác minh chữ ký số, nonce và số dư trước khi đưa vào Mempool."""
@@ -112,64 +121,73 @@ class Blockchain:
         self.save_to_disk()
         return new_block
 
-    def validate_chain(self, chain_to_check: List[Block]) -> Optional[str]:
-        """Xác thực toàn bộ chuỗi; trả về None nếu hợp lệ, ngược lại trả về lý do."""
-        if not chain_to_check:
+    def validate_chain(self, chain_to_check: List[Block]) -> Optional[str]:  # Xác thực toàn bộ một chuỗi Block; trả về None nếu hợp lệ
+        """
+        Xác thực toàn bộ chuỗi; trả về None nếu hợp lệ, ngược lại trả về lý do.
+
+        Ý nghĩa trong toàn hệ thống:
+        - Là cơ chế đồng thuận và bảo toàn tính toàn vẹn sổ cái tối cao của node: mô phỏng
+          lại toàn bộ lịch sử từ Genesis để chống giả mạo lịch sử, sửa PoW, tự in tiền
+          thưởng hay chi tiêu kép xuyên nhiều khối.
+        - Được gọi trong Blockchain.try_add_block() khi kiểm tra chuỗi ứng viên chứa khối mới
+          từ peer, và trong sync_chain() khi áp dụng Longest Chain Rule lúc đồng bộ mạng.
+        """
+        if not chain_to_check:  # Chuỗi không được phép rỗng (phải có ít nhất khối Genesis)
             return "Chuỗi rỗng"
 
         # Kiểm tra khối khởi thủy
-        genesis = self.create_genesis_block()
-        if chain_to_check[0].hash != genesis.hash:
+        genesis = self.create_genesis_block()  # Tạo lại khối Genesis chuẩn cố định (timestamp=0.0) để đối chiếu
+        if chain_to_check[0].hash != genesis.hash:  # Khối đầu tiên của chuỗi kiểm tra phải khớp Genesis chuẩn
             return "Khối khởi thủy (Genesis) không khớp"
 
-        balances = {}
-        next_nonces = {}
-        seen_tx_hashes = set()
-        target = "0" * self.difficulty
+        balances = {}  # Bảng giả lập số dư từng ví khi chạy lại từ khối 1
+        next_nonces = {}  # Bảng giả lập nonce kỳ vọng tiếp theo của từng ví
+        seen_tx_hashes = set()  # Tập lưu hash các giao dịch đã gặp để phát hiện lặp giao dịch
+        target = "0" * self.difficulty  # Tiền tố chuỗi "0" tương ứng độ khó Proof of Work
 
-        for i in range(1, len(chain_to_check)):
-            current = chain_to_check[i]
-            previous = chain_to_check[i - 1]
+        for i in range(1, len(chain_to_check)):  # Duyệt tuần tự từng khối từ index 1 đến cuối chuỗi
+            current = chain_to_check[i]  # Khối hiện tại đang kiểm tra
+            previous = chain_to_check[i - 1]  # Khối liền trước để kiểm tra liên kết băm
 
             # 1. Kiểm tra liên kết chuỗi và tính toàn vẹn của Block
-            if current.index != i:
+            if current.index != i:  # Chỉ số khối phải liên tục đúng bằng vị trí i
                 return f"Khối {i}: sai số thứ tự (index = {current.index})"
-            if current.previous_hash != previous.hash:
+            if current.previous_hash != previous.hash:  # previous_hash phải khớp với hash của khối i - 1
                 return f"Khối {i}: previous_hash không khớp hash của khối {i - 1}"
-            if current.hash != current.calculate_hash():
+            if current.hash != current.calculate_hash():  # Hash lưu trên khối phải khớp hash tính lại từ nội dung hiện tại
                 return f"Khối {i}: hash không khớp nội dung (dữ liệu khối đã bị sửa)"
-            if not current.hash.startswith(target):
+            if not current.hash.startswith(target):  # Hash phải thỏa mãn bài toán Proof of Work theo difficulty
                 return f"Khối {i}: không thỏa mãn Proof of Work (độ khó {self.difficulty})"
 
             # 2. Mỗi khối có đúng 1 giao dịch thưởng (Coinbase) ở vị trí đầu, đúng mức thưởng
-            if not current.transactions:
+            if not current.transactions:  # Mọi khối (trừ Genesis) phải có ít nhất 1 giao dịch (Coinbase)
                 return f"Khối {i}: không có giao dịch thưởng"
-            coinbase = current.transactions[0]
-            if coinbase.sender != SYSTEM_SENDER or coinbase.amount != self.mining_reward:
+            coinbase = current.transactions[0]  # Giao dịch đầu tiên bắt buộc là giao dịch thưởng đào khối
+            if coinbase.sender != SYSTEM_SENDER or coinbase.amount != self.mining_reward:  # Phải gửi từ "SYSTEM" và đúng mining_reward
                 return f"Khối {i}: giao dịch thưởng không hợp lệ"
-            if any(tx.sender == SYSTEM_SENDER for tx in current.transactions[1:]):
+            if any(tx.sender == SYSTEM_SENDER for tx in current.transactions[1:]):  # Cấm có thêm giao dịch "SYSTEM" nào khác trong khối
                 return f"Khối {i}: có nhiều hơn một giao dịch thưởng"
 
             # 3. Xác minh chữ ký số ECDSA, chống trùng lặp, nonce và số dư từng giao dịch
-            for tx in current.transactions:
-                if not tx.is_valid():
+            for tx in current.transactions:  # Duyệt từng giao dịch trong khối hiện tại
+                if not tx.is_valid():  # Kiểm tra cấu trúc, số tiền > 0 và chữ ký ECDSA (trừ SYSTEM)
                     return f"Khối {i}: chữ ký ECDSA của giao dịch không hợp lệ"
-                tx_hash = tx.calculate_hash()
-                if tx_hash in seen_tx_hashes:
+                tx_hash = tx.calculate_hash()  # Tính hash giao dịch để kiểm tra trùng lặp trên toàn chuỗi
+                if tx_hash in seen_tx_hashes:  # Nếu hash này đã xuất hiện ở khối trước hoặc trước đó trong khối
                     return f"Khối {i}: giao dịch bị lặp lại"
-                seen_tx_hashes.add(tx_hash)
+                seen_tx_hashes.add(tx_hash)  # Ghi nhận hash giao dịch đã được xác nhận
 
-                if tx.sender != SYSTEM_SENDER:
-                    expected_nonce = next_nonces.get(tx.sender, 0)
-                    if tx.nonce != expected_nonce:
+                if tx.sender != SYSTEM_SENDER:  # Với giao dịch chuyển tiền thông thường của người dùng:
+                    expected_nonce = next_nonces.get(tx.sender, 0)  # Lấy nonce kỳ vọng hiện tại của người gửi (mặc định 0)
+                    if tx.nonce != expected_nonce:  # Bắt buộc nonce tăng tuần tự 0, 1, 2... không nhảy cóc/lặp
                         return f"Khối {i}: sai nonce (mong đợi {expected_nonce}, nhận {tx.nonce})"
-                    next_nonces[tx.sender] = expected_nonce + 1
-                    if balances.get(tx.sender, 0.0) < tx.amount:
+                    next_nonces[tx.sender] = expected_nonce + 1  # Tăng nonce kỳ vọng cho giao dịch kế tiếp của ví này
+                    if balances.get(tx.sender, 0.0) < tx.amount:  # Kiểm tra số dư tích lũy tính đến thời điểm này có đủ chi không
                         return f"Khối {i}: giao dịch chi vượt số dư"
-                    balances[tx.sender] -= tx.amount
-                balances[tx.recipient] = balances.get(tx.recipient, 0.0) + tx.amount
+                    balances[tx.sender] -= tx.amount  # Trừ tiền chi khỏi số dư tạm tính của người gửi
+                balances[tx.recipient] = balances.get(tx.recipient, 0.0) + tx.amount  # Cộng tiền vào số dư tạm tính của người nhận (gồm cả Coinbase)
 
-        return None
+        return None  # Duyệt hết chuỗi không phát hiện lỗi -> chuỗi hợp lệ hoàn toàn
 
     def is_chain_valid(self, chain_to_check: List[Block]) -> bool:
         """Thuật toán xác thực toàn bộ chuỗi khi đồng bộ từ Full Node khác."""
